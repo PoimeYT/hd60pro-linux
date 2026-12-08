@@ -328,6 +328,13 @@ int mst3367_detect(struct mz_dev *m, struct video_mode *mode)
 	int st = RD(0, 0x55);
 	if (st < 0)
 		return -1;
+	static int shown_st = -1;	/* verbose: report receiver lock changes once */
+	if (m->verbose && st != shown_st) {
+		printf("MST3367 input status %02x (%s)\n", st,
+		       (st & 0x3c) == 0x3c ? "locked" : st & 0x3c ? "partly locked: unsupported or unstable mode?" : "nothing");
+		fflush(stdout);
+		shown_st = st;
+	}
 	if ((st & 0x3c) != 0x3c)
 		return 0;
 

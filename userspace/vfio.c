@@ -189,11 +189,26 @@ int vfio_open(struct vfio_dev *d, const char *bdf)
 		d->bar[i].map = p;
 	}
 
-	/* Memory space + bus master. */
+	/* Before the card is switched on: it must never be able to interrupt the host. */
+	if ((r = vfio_intx_silence(d))) {
+		fprintf(stderr,
+			"vfio: cannot mask the card's interrupt line: %s.\n"
+			"      Refusing to run: an unmasked line shared with another device could get\n"
+			"      that device's interrupt switched off by the kernel.%s\n",
+			strerror(-r), r == -EBUSY ? " (the line is shared and the card cannot mask itself)" : "");
+		goto fail;
+	}
+
+	/*
+	 * Memory space only. Bus mastering stays off until the driver has DMA
+	 * buffers to hand the card (vfio_bus_master): the card's firmware can
+	 * still hold DMA addresses from an earlier session and starts writing to
+	 * them the moment it may.
+	 */
 	uint16_t cmd;
 	if ((r = vfio_cfg_read(d, 4, &cmd, 2)))
 		goto fail;
-	cmd |= 0x6;
+	cmd = (cmd | 0x2) & ~0x4;
 	if ((r = vfio_cfg_write(d, 4, &cmd, 2)))
 		goto fail;
 	return 0;
@@ -226,6 +241,16 @@ void vfio_close(struct vfio_dev *d)
 	if (d->container >= 0)
 		close(d->container);
 	d->container = d->group = d->device = d->irq_efd = -1;
+}
+
+int vfio_bus_master(struct vfio_dev *d, bool on)
+{
+	uint16_t cmd;
+	int r = vfio_cfg_read(d, 4, &cmd, 2);
+	if (r)
+		return r;
+	cmd = on ? cmd | 0x4 : cmd & ~0x4;
+	return vfio_cfg_write(d, 4, &cmd, 2);
 }
 
 int vfio_cfg_read(struct vfio_dev *d, unsigned off, void *buf, size_t len)
@@ -266,6 +291,16 @@ int vfio_dma_alloc(struct vfio_dev *d, struct dma_buf *b, size_t size, uint64_t 
 	return 0;
 }
 
+/*
+ * Unmaps every DMA mapping in [iova, iova + size), whoever made it: used after
+ * a worker process died with its buffers still mapped (and pinned).
+ */
+int vfio_dma_unmap_range(struct vfio_dev *d, uint64_t iova, uint64_t size)
+{
+	struct vfio_iommu_type1_dma_unmap u = { .argsz = sizeof(u), .iova = iova, .size = size };
+	return ioctl(d->container, VFIO_IOMMU_UNMAP_DMA, &u) ? -errno : 0;
+}
+
 void vfio_dma_free(struct vfio_dev *d, struct dma_buf *b)
 {
 	if (!b->virt)
@@ -296,6 +331,37 @@ int vfio_intx_enable(struct vfio_dev *d)
 		return -e;
 	}
 	return 0;
+}
+
+/*
+ * The driver polls the card's status registers and never needs its interrupt.
+ * But vfio-pci clears the card's INTx-disable bit when the device is opened,
+ * and with no handler registered for the line, an interrupt the card raises
+ * stays asserted until the next poll acks it. If the line is shared with
+ * another device, the kernel then sees an interrupt nobody handles and, after
+ * enough of them, switches the whole line off, taking that other device (USB,
+ * SATA, ...) down with it. So hand the line to vfio-pci, whose handler masks
+ * the card at the first interrupt, and mask it right away: the card can then
+ * never raise an interrupt on the host.
+ */
+int vfio_intx_silence(struct vfio_dev *d)
+{
+	struct vfio_irq_info ii = { .argsz = sizeof(ii), .index = VFIO_PCI_INTX_IRQ_INDEX };
+	if (ioctl(d->device, VFIO_DEVICE_GET_IRQ_INFO, &ii))
+		return -errno;
+	if (!ii.count)
+		return 0;	/* no INTx pin: nothing can fire */
+	int r = vfio_intx_enable(d);
+	if (r)
+		return r;
+	struct vfio_irq_set s = {
+		.argsz = sizeof(s),
+		.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_MASK,
+		.index = VFIO_PCI_INTX_IRQ_INDEX,
+		.start = 0,
+		.count = 1,
+	};
+	return ioctl(d->device, VFIO_DEVICE_SET_IRQS, &s) ? -errno : 0;
 }
 
 int vfio_intx_unmask(struct vfio_dev *d)

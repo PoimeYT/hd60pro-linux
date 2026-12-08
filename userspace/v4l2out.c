@@ -43,15 +43,15 @@ int v4l2out_open(struct v4l2out *o, const char *dev, unsigned width, unsigned he
 	f.fmt.pix.bytesperline = width;
 	f.fmt.pix.sizeimage = width * height * 3 / 2;
 	f.fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
+	/* -EBUSY (not printed): a reader holds the device at another size; the caller retries. */
 	if (ioctl(o->fd, VIDIOC_S_FMT, &f)) {
 		e = errno;
-		fprintf(stderr, "v4l2out: S_FMT %ux%u: %s\n", width, height, strerror(e));
+		if (e != EBUSY)
+			fprintf(stderr, "v4l2out: S_FMT %ux%u: %s\n", width, height, strerror(e));
 		goto fail;
 	}
 	if (f.fmt.pix.width != width || f.fmt.pix.height != height || f.fmt.pix.pixelformat != V4L2_PIX_FMT_YUV420) {
 		e = EBUSY;
-		fprintf(stderr, "v4l2out: %s is fixed to %ux%u, wanted %ux%u I420 (close the programs reading it)\n", dev,
-			f.fmt.pix.width, f.fmt.pix.height, width, height);
 		goto fail;
 	}
 	struct v4l2_streamparm p = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT };

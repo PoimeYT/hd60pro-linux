@@ -84,7 +84,7 @@ int mz_preflight(const char *bdf, FILE *report)
 		fprintf(stderr,
 			"The IOMMU is off (the card has no IOMMU group), so the driver cannot run.\n"
 			"Enable VT-d/AMD-Vi in the firmware setup; Intel systems usually also need\n"
-			"intel_iommu=on on the kernel command line, then a reboot.\n"
+			"intel_iommu=on iommu=pt on the kernel command line, then a reboot.\n"
 			"Do not work around this with VFIO's no-IOMMU mode: the card could then\n"
 			"write anywhere in memory.\n");
 		return -ENOTSUP;
@@ -195,6 +195,31 @@ void mz_close(struct mz_dev *m)
 	m->bar0 = m->bar5 = NULL;
 }
 
+/*
+ * BAR reads came back all ones. Confirm through config space (read by the
+ * kernel, safe even for a missing device): the card is gone when it no longer
+ * answers with its vendor ID, or when memory decoding was switched off (a
+ * reset by something else), so its BARs no longer reach it.
+ */
+bool mz_check_gone(struct mz_dev *m)
+{
+	uint16_t id = 0xffff, cmd = 0;
+	if (vfio_cfg_read(&m->vfio, 0, &id, 2) || id != 0x12ab ||
+	    vfio_cfg_read(&m->vfio, 4, &cmd, 2) || !(cmd & 0x2)) {
+		mz_mark_dead(m);
+		return true;
+	}
+	return false;
+}
+
+void mz_mark_dead(struct mz_dev *m)
+{
+	if (!m->dead)
+		fprintf(stderr, "mz0380: the card reads back all ones (removed, powered down or reset): "
+				"no longer touching it\n");
+	m->dead = true;
+}
+
 /* Same sequence as CPCIBaseDevice::OnInterruptHandle. */
 void mz_ack_irq(struct mz_dev *m)
 {
@@ -211,6 +236,8 @@ void mz_ack_irq(struct mz_dev *m)
  */
 static int mz_cmd_locked(struct mz_dev *m, const uint32_t *words, int n, int timeout_ms)
 {
+	if (m->dead)
+		return -ENODEV;
 	mz_wr(m, MZ_CMD_STATUS, 0);
 	for (int i = 0; i < n; i++)
 		mz_wr(m, MZ_PARAM(i), words[i]);
@@ -219,13 +246,17 @@ static int mz_cmd_locked(struct mz_dev *m, const uint32_t *words, int n, int tim
 	uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000;
 	do {
 		uint32_t irq = mz_rd(m, MZ_IRQ_STATUS);
+		uint32_t st = mz_rd(m, MZ_CMD_STATUS);
+		/* All ones: the card is gone (reads of a missing device). Its "done" bit is not real. */
+		if (irq == 0xffffffff && st == 0xffffffff && mz_check_gone(m))
+			return -ENODEV;
 		if (irq && irq != 0xffffffff) {
 			m->pending_irq |= irq & ~MZ_IRQ_CMD_DONE;
 			mz_ack_irq(m);
 			if (irq & MZ_IRQ_CMD_DONE)
 				goto done;
 		}
-		if (mz_rd(m, MZ_CMD_STATUS) & 1)
+		if (st & 1)
 			goto done;
 		usleep(200);
 	} while (now_us() < deadline);
@@ -260,7 +291,7 @@ int mz_boot(struct mz_dev *m)
 	mz_ack_irq(m);
 
 	int ok = 0;
-	for (int i = 0; i < 100 && !ok; i++) {
+	for (int i = 0; i < 100 && !ok && !m->dead; i++) {
 		/* Tell the endpoint where its BAR0 lives (inbound window). */
 		ep_wr(m, EP_INBOUND_START, (uint32_t)(m->bar0_bus + 4));
 		ep_wr(m, EP_INBOUND_LIMIT, (uint32_t)(m->bar0_bus + 0x5f));
@@ -275,7 +306,7 @@ int mz_boot(struct mz_dev *m)
 		return -ETIMEDOUT;
 	}
 
-	for (int i = 0; i < 100; i++) {
+	for (int i = 0; i < 100 && !m->dead; i++) {
 		uint32_t ver[] = { MZ_CMD_GET_VERSION, 0, 0 };
 		if (mz_cmd(m, ver, 3, 5000) == 0 && mz_rd(m, MZ_CMD_STATUS) == MZ_STATUS_READY) {
 			usleep(100 * 1000);

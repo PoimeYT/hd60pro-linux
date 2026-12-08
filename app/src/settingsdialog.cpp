@@ -99,7 +99,7 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
 	m_preview->setChecked(m_s.previewOn);
 	m_appAutostart = new QCheckBox(tr("Open HD60 Pro in the tray when I log in (Listen stays as I left it)"));
 	m_appAutostart->setChecked(appAutostartEnabled());
-	m_driverAutostart = new QCheckBox(tr("Start the driver when I log in (needed for HDMI passthrough)"));
+	m_driverAutostart = new QCheckBox(tr("Start the driver at boot (needed for capture and HDMI passthrough)"));
 	m_driverAutostart->setChecked(driverAutostartEnabled());
 	general->addWidget(m_preview);
 	general->addWidget(m_appAutostart);

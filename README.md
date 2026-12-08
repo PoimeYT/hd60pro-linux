@@ -13,8 +13,9 @@ What you get:
 - **An audio input** called "HD60 Pro Audio".
 - **HDMI OUT passthrough** to your TV or monitor, with picture and sound.
 
-After installing, the card is set up at every boot and the driver starts when
-you log in. There is nothing to run by hand.
+After installing, the card is set up at every boot and the driver runs from
+boot to shutdown; its audio appears in your session when you log in. There is
+nothing to run by hand.
 
 > Not affiliated with, endorsed by, or supported by Elgato or Corsair.
 > "Elgato" and "Game Capture HD60 Pro" are trademarks of their owners and are
@@ -116,18 +117,20 @@ A number above 0 means it is on: go to step 3. If it prints 0:
 
 1. In your PC's firmware (BIOS/UEFI) setup, enable **VT-d** (Intel) or
    **AMD-Vi / IOMMU / SVM** (AMD).
-2. **AMD**: that is normally all. **Intel**: also add `intel_iommu=on` to the
-   kernel command line. How depends on your bootloader:
+2. **AMD**: that is normally all. **Intel**: also add `intel_iommu=on iommu=pt`
+   to the kernel command line. (`iommu=pt` leaves every other device, such as
+   your graphics card and disks, working exactly as before; only the capture
+   card is put behind the IOMMU.) How depends on your bootloader:
 
    - **GRUB** (Ubuntu, Debian, Mint, most Arch installs): edit
-     `/etc/default/grub`, add `intel_iommu=on` inside the quotes of
+     `/etc/default/grub`, add `intel_iommu=on iommu=pt` inside the quotes of
      `GRUB_CMDLINE_LINUX_DEFAULT`, then run `sudo update-grub`
      (Debian/Ubuntu) or `sudo grub-mkconfig -o /boot/grub/grub.cfg` (Arch).
-   - **Fedora**: `sudo grubby --update-kernel=ALL --args="intel_iommu=on"`
-   - **systemd-boot**: add it to `/etc/kernel/cmdline` and regenerate the
+   - **Fedora**: `sudo grubby --update-kernel=ALL --args="intel_iommu=on iommu=pt"`
+   - **systemd-boot**: add them to `/etc/kernel/cmdline` and regenerate the
      entries with your distribution's tool, or append it to the `options`
      line of the entry in `/boot/loader/entries/`.
-   - **Limine** (CachyOS): add it inside the quotes of `KERNEL_CMDLINE` in
+   - **Limine** (CachyOS): add them inside the quotes of `KERNEL_CMDLINE` in
      `/etc/default/limine`, then run `sudo limine-update`.
 
 3. Reboot and run the check again.
@@ -147,8 +150,7 @@ Run the installer as your normal user, not with `sudo`. It asks for your
 password for the system parts, builds the driver and the app, and tells you
 at the end whether anything is still missing.
 
-Then **log out and back in** once (or reboot), so that the memory limit the
-driver needs applies.
+Then **restart** the PC. From then on the driver starts at every boot.
 
 ### 4. Use it
 
@@ -179,13 +181,14 @@ It names the first thing that is wrong and what to do about it.
 | "The IOMMU is off" | Step 2 is not done, or you have not rebooted since. |
 | "shares IOMMU group … with devices the system is using" | The slot the card is in is not isolated. Move the card to another PCIe slot (one wired directly to the CPU usually works). Do **not** follow VFIO guides that tell you to bind the other devices or to patch the kernel (ACS override). |
 | "not bound to vfio-pci" | The boot step did not run: `systemctl status hd60pro-bind.service` |
+| No signal with a Switch 2 or another 4K/120 Hz console | The card takes 1080p60 at most. Set the console's output to 1080p and switch 120 Hz off. |
 | The app says "The driver is not running" | Press *Start the driver* in the app; it shows the reason if it cannot. |
 | The app says "No signal" | The source is off, asleep, or plugged into HDMI OUT instead of HDMI IN. |
 | No "HD60 Pro" camera in OBS | `v4l2loopback` is missing or was already loaded with other settings: `ls /dev/video60`, then reboot. |
-| Picture but a slow consumer sees torn frames | The memory limit has not applied yet: log out and back in. |
 | The card is passed through to a virtual machine | Only one of them can use it. Shut the VM down first. |
 
-Driver messages: `journalctl --user -u hd60pro -b`. For bug reports see
+Driver messages: `journalctl -u hd60pro -b` (the audio in your session:
+`journalctl --user -u hd60pro-audio -b`). For bug reports see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Uninstall
@@ -194,8 +197,8 @@ Driver messages: `journalctl --user -u hd60pro -b`. For bug reports see
 ./system/uninstall.sh
 ```
 
-This removes everything the installer added. If you added `intel_iommu=on`
-yourself in step 2 you can leave it; it does no harm.
+This removes everything the installer added. If you added `intel_iommu=on
+iommu=pt` yourself in step 2 you can leave it; it does no harm.
 
 ## Is this safe for my system?
 
@@ -213,6 +216,38 @@ and the IOMMU limits the card to the memory the driver hands it.
   touch the bootloader, the initramfs or udev rules.
 - It never sends the commands that rewrite the card's firmware, so it cannot
   brick the card.
+- The card can never interrupt the host: its interrupt line is handed to the
+  kernel's VFIO driver and kept masked (the driver polls instead), so it cannot
+  disturb another device that shares the line.
+- The card is never put into the D3hot power state: it does not come back
+  from it, and the kernel then waits for it until the whole machine locks up.
+  The boot step switches the card's resets off (the default one is a D3hot
+  round trip), refuses to bind unless vfio-pci is set to keep idle devices
+  powered, and the card is released from vfio-pci before suspend (suspend
+  puts devices with a driver into D3hot). If it cannot be released, the
+  suspend is refused.
+- The card only gets bus mastering (DMA) once the driver has buffers for it:
+  its firmware can still hold addresses from an earlier session.
+- The driver runs as a system service from boot to shutdown and keeps the
+  card open all that time, so logging out does not close it. It restarts its
+  worker by itself after an error or crash, after first stopping the card and
+  only then removing its DMA buffers. When the card is finally closed
+  the kernel resets it with a bus reset, which is safe but stops the card's
+  firmware until the next restart (see "Known limits" below).
+- If the card stops answering (it reads back all ones), the driver stops
+  touching it at once and exits.
+- The driver service is capped at 256 MB of memory and stops within 10
+  seconds, so it cannot starve the desktop or hold up shutdown or suspend.
+
+### Known limits
+
+- If the driver is stopped by hand (`sudo systemctl stop hd60pro`), the card
+  does not work again until the PC **restarts**. Logging out does not stop it.
+  The diagnostic commands (`hd60pro probe`, `detect`, `capture`, ...) open and
+  close the card, so after one of them the same applies; they cannot open it
+  while the service runs.
+- Never switch the card's `pm` reset back on or let vfio-pci power the card
+  down: either one locks up the machine.
 
 More detail is in [SECURITY.md](SECURITY.md).
 

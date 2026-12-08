@@ -110,7 +110,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_settings(AppSet
 		updateStatusLine();
 	});
 	connect(&m_recorder, &Recorder::finished, this, [this](bool ok, const QString &msg, const QString &) {
-		updateRecordUi();
+		onDriver(m_state);	// the preview comes back now that ffmpeg has let go of the camera
 		m_notice = msg.section(QLatin1Char('\n'), 0, 0);
 		updateStatusLine();
 		// A problem is never only a status-line note: it must be seen.
@@ -233,13 +233,13 @@ void MainWindow::onDriver(const DriverState &s)
 
 	// A recording cannot outlive the stream it reads.
 	if (m_recorder.isRecording() && (s.kind != DriverState::Streaming || !s.sameStream(old))) {
-		m_recorder.stop(s.kind == DriverState::Streaming ? tr("the input format changed")
+		m_recorder.stop(s.kind == DriverState::Streaming || s.kind == DriverState::DeviceBusy ? tr("the input format changed")
 				: s.kind == DriverState::Stopped || s.kind == DriverState::NotInstalled ? tr("the driver stopped")
 				: tr("input signal lost"));
 	}
 	// The audio source exists while the driver runs.
 	m_listener.setSourceAvailable(s.kind == DriverState::NoSignal || s.kind == DriverState::Streaming ||
-				      s.kind == DriverState::Unsupported);
+				      s.kind == DriverState::Unsupported || s.kind == DriverState::DeviceBusy);
 
 	QString text;
 	bool canStart = false;
@@ -257,8 +257,17 @@ void MainWindow::onDriver(const DriverState &s)
 	case DriverState::Unsupported:
 		text = tr("%1 cannot be captured (the picture is too large for the card).\nHDMI OUT still works.").arg(s.modeText());
 		break;
+	case DriverState::DeviceBusy:
+		// The preview has just been released (it only runs while streaming); OBS or a browser may still hold it.
+		text = tr("The input changed to %1.\n\nWaiting for other programs using the \"HD60 Pro\" camera (OBS, a browser, "
+			  "a video call) to let go of it; close it there if this does not clear.").arg(s.modeText());
+		break;
 	case DriverState::Streaming:
-		text = m_settings.previewOn ? tr("Starting the preview…") : tr("Preview is off (Settings).\n%1").arg(s.modeText());
+		if (m_recorder.isRecording())
+			text = tr("Recording %1\n\nThe preview is paused while recording: the camera can only be read by one "
+				  "program at a time.").arg(s.modeText());
+		else
+			text = m_settings.previewOn ? tr("Starting the preview…") : tr("Preview is off (Settings).\n%1").arg(s.modeText());
 		break;
 	}
 	m_message->setText(text);
@@ -282,9 +291,12 @@ void MainWindow::stopPreview()
 
 // The preview runs only while the driver is streaming and the window is visible, and
 // it is released as soon as the stream changes so the driver can set a new format.
+// v4l2loopback lets only one program stream from the camera at a time, so the preview
+// also gives way to a recording (ffmpeg reads the same device).
 void MainWindow::updatePreview()
 {
-	const bool want = m_state.kind == DriverState::Streaming && m_settings.previewOn && isVisible() && !isMinimized();
+	const bool want = m_state.kind == DriverState::Streaming && m_settings.previewOn && isVisible() && !isMinimized() &&
+			  !m_recorder.isRecording() && !m_recordStarting;
 	if (!want) {
 		stopPreview();
 		return;
@@ -329,9 +341,13 @@ void MainWindow::toggleRecord()
 		return;
 	}
 	QApplication::setOverrideCursor(Qt::WaitCursor);	// the first start tests the encoders
+	m_recordStarting = true;
+	stopPreview();	// release the camera first: ffmpeg cannot open it while the preview streams from it
 	QString err;
 	const bool ok = m_recorder.start(m_state, m_settings, &err);
+	m_recordStarting = false;
 	QApplication::restoreOverrideCursor();
+	onDriver(m_state);	// paused-preview message, or the preview back if the start failed
 	if (!ok) {
 		if (isVisible())
 			QMessageBox::warning(this, tr("Recording"), err);
@@ -405,6 +421,9 @@ void MainWindow::updateStatusLine()
 		break;
 	case DriverState::Unsupported:
 		parts << tr("Input %1 (not capturable)").arg(m_state.modeText());
+		break;
+	case DriverState::DeviceBusy:
+		parts << tr("Input %1 (camera busy in another program)").arg(m_state.modeText());
 		break;
 	case DriverState::Stopped:
 		parts << tr("Driver stopped");

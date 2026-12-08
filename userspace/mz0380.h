@@ -84,6 +84,7 @@ struct mz_dev {
 	int i2c_bank;		/* bank last written to MST3367 reg 0, -1 unknown */
 	int verbose;
 	uint32_t pending_irq;	/* data-pipe IRQ bits seen while waiting for a command */
+	volatile bool dead;	/* the card reads back all ones: off the bus or reset; never touch it again */
 	pthread_mutex_t lock;	/* serialises the mailbox (recursive) */
 	unsigned board_major, board_minor;
 };
@@ -117,10 +118,14 @@ int mz_preflight(const char *bdf, FILE *report);
 int mz_open(struct mz_dev *m, const char *bdf);
 void mz_close(struct mz_dev *m);
 void mz_ack_irq(struct mz_dev *m);
+/* Records that the card stopped answering; every later command fails at once. */
+void mz_mark_dead(struct mz_dev *m);
+/* After an all-ones BAR read: true (and marked dead) if config space confirms the card is gone. */
+bool mz_check_gone(struct mz_dev *m);
 void mz_lock(struct mz_dev *m);
 void mz_unlock(struct mz_dev *m);
 
-/* Send words[0..n) (words[0] = command id). Returns 0 on completion. */
+/* Send words[0..n) (words[0] = command id). Returns 0 on completion, -ENODEV once the card is dead. */
 int mz_cmd(struct mz_dev *m, const uint32_t *words, int n, int timeout_ms);
 
 int mz_boot(struct mz_dev *m);

@@ -58,4 +58,5 @@ private:
 	QAction *m_trayListen = nullptr, *m_trayRecord = nullptr;
 	QString m_notice;	// last recording result, shown in the status line
 	bool m_quitting = false;
+	bool m_recordStarting = false;	// keeps the preview off while ffmpeg is being started
 };

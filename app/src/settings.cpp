@@ -112,11 +112,11 @@ bool setAppAutostart(bool on, QString *error)
 	return true;
 }
 
-static int systemctlUser(const QStringList &args, QString *out)
+static int systemctl(const QStringList &args, QString *out)
 {
 	QProcess p;
-	p.start(QStringLiteral("systemctl"), QStringList{QStringLiteral("--user")} + args);
-	if (!p.waitForFinished(10000)) {
+	p.start(QStringLiteral("systemctl"), args);
+	if (!p.waitForFinished(60000)) {	// "enable" may wait for a password prompt
 		p.kill();
 		p.waitForFinished(1000);
 		if (out)
@@ -128,14 +128,15 @@ static int systemctlUser(const QStringList &args, QString *out)
 	return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
 }
 
+// The driver is the system service hd60pro.service, started at boot.
 bool driverAutostartEnabled()
 {
 	QString out;
-	systemctlUser({QStringLiteral("is-enabled"), QStringLiteral("hd60pro.service")}, &out);
+	systemctl({QStringLiteral("is-enabled"), QStringLiteral("hd60pro.service")}, &out);
 	return out == QLatin1String("enabled");
 }
 
 bool setDriverAutostart(bool on, QString *error)
 {
-	return systemctlUser({on ? QStringLiteral("enable") : QStringLiteral("disable"), QStringLiteral("hd60pro.service")}, error) == 0;
+	return systemctl({on ? QStringLiteral("enable") : QStringLiteral("disable"), QStringLiteral("hd60pro.service")}, error) == 0;
 }

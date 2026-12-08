@@ -11,6 +11,7 @@ struct DriverState {
 		Stopped,	// unit exists, not running
 		NoSignal,	// running, nothing on HDMI IN
 		Unsupported,	// running, input mode cannot be captured
+		DeviceBusy,	// running, new mode, but a program holds the camera at the old size
 		Streaming,
 	};
 	Kind kind = Stopped;

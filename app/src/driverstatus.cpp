@@ -43,6 +43,8 @@ bool parseDriverStatus(const QByteArray &json, DriverState *out)
 		s.kind = DriverState::NoSignal;
 	else if (state == QLatin1String("unsupported"))
 		s.kind = DriverState::Unsupported;
+	else if (state == QLatin1String("device_busy"))
+		s.kind = DriverState::DeviceBusy;
 	else
 		return false;
 	s.width = qBound(0, o.value(QLatin1String("width")).toInt(), 8192);
@@ -73,6 +75,11 @@ QString DriverStatus::statusPath() const
 	const QByteArray test = qgetenv("HD60_STATUS_FILE");	// tests point the app at a prepared file
 	if (!test.isEmpty())
 		return QString::fromLocal8Bit(test);
+	// The system service writes to its runtime directory; a driver started by hand
+	// ("hd60pro run") writes to the session's runtime directory.
+	const QString service = QStringLiteral("/run/hd60pro/hd60pro.status");
+	if (QFile::exists(service))
+		return service;
 	return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + QStringLiteral("/hd60pro.status");
 }
 
@@ -102,7 +109,7 @@ void DriverStatus::refresh()
 	if (!live) {
 		// systemd is only asked every few seconds: it is a process spawn.
 		if (m_first || m_tick++ % 6 == 0) {
-			m_unitState = runOut(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("show"),
+			m_unitState = runOut(QStringLiteral("systemctl"), {QStringLiteral("show"),
 					     QStringLiteral("-p"), QStringLiteral("LoadState"), QStringLiteral("-p"),
 					     QStringLiteral("ActiveState"), QStringLiteral("hd60pro.service")});
 		}
@@ -130,8 +137,9 @@ void DriverStatus::refresh()
 
 void DriverStatus::startDriver()
 {
-	QProcess::execute(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("reset-failed"), QStringLiteral("hd60pro.service")});
-	QProcess::execute(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("start"), QStringLiteral("hd60pro.service")});
+	// A system service: systemd asks for the password (polkit) where that is needed.
+	QProcess::execute(QStringLiteral("systemctl"), {QStringLiteral("reset-failed"), QStringLiteral("hd60pro.service")});
+	QProcess::execute(QStringLiteral("systemctl"), {QStringLiteral("start"), QStringLiteral("hd60pro.service")});
 	m_first = true;
 	refresh();
 	if (m_state.kind == DriverState::Stopped) {
@@ -143,7 +151,8 @@ void DriverStatus::startDriver()
 			why = QString::fromUtf8(p.readAllStandardError()).trimmed();
 		else
 			p.kill(), p.waitForFinished(500);
-		m_state.problem = why.isEmpty() ? tr("The driver did not start. See: journalctl --user -u hd60pro -b") : why;
+		m_state.problem = why.isEmpty() ? tr("The driver did not start. If it ran earlier in this boot, the card only "
+						     "works again after a restart. Details: journalctl -u hd60pro -b") : why;
 		emit changed(m_state);
 	}
 }

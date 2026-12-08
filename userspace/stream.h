@@ -12,7 +12,10 @@
 #define ENC_BUF_SIZE	0x34bd00	/* announced by cmds 0x04/0x05 */
 #define ENC_HDR_SIZE	0x1000		/* H.264 payload offset in an encoder buffer */
 #define AUDIO_BUF_SIZE	0x2000		/* per slot, 4 slots per channel */
-#define AUDIO_PERIOD_BYTES 4096		/* 4 x 256 frames x 16-bit stereo (cmd 0x2a period) */
+#define AUDIO_PERIOD_BYTES 4096
+/* Every IOVA the stream maps lies in [STREAM_IOVA_START, STREAM_IOVA_END). */
+#define STREAM_IOVA_START	0x10000000ull
+#define STREAM_IOVA_END		0x40000000ull		/* 4 x 256 frames x 16-bit stereo (cmd 0x2a period) */
 
 struct stream_cfg {
 	unsigned bitrate;	/* CustomEncoderVideoBitRateProperty, bit/s */

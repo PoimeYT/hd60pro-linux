@@ -36,6 +36,14 @@ private slots:
 		QCOMPARE(s.kind, DriverState::NoSignal);
 		QVERIFY(s.modeText().isEmpty());
 	}
+	void parsesDeviceBusy()
+	{
+		DriverState s;
+		QVERIFY(parseDriverStatus(R"({"state":"device_busy","pid":1,"hdmi_out":"passthrough on","measured_fps":0.0,)"
+					  R"("video_device":"/dev/video60","width":720,"height":480,"interlaced":false,"fps":60,"ntsc":true,"audio_rate":48000})", &s));
+		QCOMPARE(s.kind, DriverState::DeviceBusy);
+		QCOMPARE(s.modeText(), QStringLiteral("720x480p59.94"));
+	}
 	void rejectsBrokenStatus()
 	{
 		DriverState s;

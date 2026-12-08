@@ -2,14 +2,27 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # hd60pro-bind USER
+# hd60pro-bind --release
 #
 # Run as root at boot (hd60pro-bind.service). Hands every HD60 Pro to vfio-pci
-# and lets USER open it. It only ever acts on the HD60 Pro itself:
+# and lets USER open it. --release (before suspend) gives the cards back to
+# no driver. It only ever acts on the HD60 Pro itself:
 #   - cards are matched by PCI ID, never by address;
 #   - a card that shares its IOMMU group with a device the system is using is
 #     left alone (nothing else is ever unbound or rebound);
 #   - a card another driver already holds is left alone.
 # Nothing here is persistent; a reboot without this script undoes it.
+#
+# The card never comes back from the D3hot power state: the kernel waits for
+# it and the whole machine locks up. So the card must never be put into D3hot:
+#   - vfio-pci must not power down idle devices (disable_idle_d3=1, set in
+#     /etc/modprobe.d/hd60pro-vfio.conf); the card is not bound otherwise;
+#   - the card's reset methods are switched off, because the first one the
+#     kernel tries ("pm") is a D3hot round trip (vfio-pci then falls back to a
+#     bus reset of the card's own root port when the device is closed: safe,
+#     but it stops the card's firmware until the next restart);
+#   - before suspend the card is released from vfio-pci (--release), because
+#     system suspend puts devices that have a driver into D3hot.
 #
 # HD60_SYSFS / HD60_DEV / HD60_DRYRUN exist for testing against a fake tree.
 set -u
@@ -19,8 +32,8 @@ DEV=${HD60_DEV:-/dev}
 DRY=${HD60_DRYRUN:-}
 
 user=${1:-}
-if [ -z "$user" ] || ! id "$user" >/dev/null 2>&1; then
-	echo "usage: hd60pro-bind USER (an existing user)" >&2
+if [ -z "$user" ] || { [ "$user" != --release ] && ! id "$user" >/dev/null 2>&1; }; then
+	echo "usage: hd60pro-bind USER (an existing user) | hd60pro-bind --release" >&2
 	exit 2
 fi
 
@@ -36,17 +49,54 @@ driver_of() {
 	if [ -e "$1/driver" ]; then basename "$(readlink "$1/driver")"; fi
 }
 
+is_card() {	# is_card SYSFS-DEVICE-DIR
+	[ "$(cat "$1/vendor" 2>/dev/null)" = 0x12ab ] || return 1
+	case "$(cat "$1/device" 2>/dev/null)" in 0x0380 | 0x0381) ;; *) return 1 ;; esac
+	[ "$(cat "$1/subsystem_vendor" 2>/dev/null)" = 0x1cfa ]
+}
+
+group_in_use() {	# group_in_use NODE: true while any process has the VFIO group node open
+	local fd
+	for fd in /proc/[0-9]*/fd/*; do
+		[ "$(readlink "$fd" 2>/dev/null)" = "$1" ] && return 0
+	done
+	return 1
+}
+
+if [ "$user" = --release ]; then
+	# Before suspend: the driver has been stopped; make sure nothing still has
+	# the card open, then unbind it so suspend leaves it alone (no driver, no D3).
+	rc=0
+	for dev in "$SYS"/bus/pci/devices/*; do
+		is_card "$dev" || continue
+		bdf=${dev##*/}
+		[ "$(driver_of "$dev")" = vfio-pci ] || continue
+		node="$DEV/vfio/$(basename "$(readlink "$dev/iommu_group")")"
+		if [ -z "$DRY" ]; then
+			pkill -KILL -x hd60pro 2>/dev/null
+			for _ in $(seq 50); do group_in_use "$node" || break; sleep 0.1; done
+			if group_in_use "$node"; then
+				# An unbind would wait for the holder forever and hang the suspend.
+				echo "$bdf: $node is still open; not releasing it" >&2
+				rc=1
+				continue
+			fi
+		fi
+		write "$bdf" "$SYS/bus/pci/drivers/vfio-pci/unbind"
+		echo "$bdf: released from vfio-pci for suspend"
+	done
+	exit $rc
+fi
+
 found=0
 rc=0
 for dev in "$SYS"/bus/pci/devices/*; do
-	[ "$(cat "$dev/vendor" 2>/dev/null)" = 0x12ab ] || continue
-	case "$(cat "$dev/device" 2>/dev/null)" in 0x0380 | 0x0381) ;; *) continue ;; esac
-	[ "$(cat "$dev/subsystem_vendor" 2>/dev/null)" = 0x1cfa ] || continue
+	is_card "$dev" || continue
 	found=1
 	bdf=${dev##*/}
 
 	if [ ! -e "$dev/iommu_group" ]; then
-		echo "$bdf: the IOMMU is off (add intel_iommu=on to the kernel command line); not binding" >&2
+		echo "$bdf: the IOMMU is off (add intel_iommu=on iommu=pt to the kernel command line); not binding" >&2
 		rc=1
 		continue
 	fi
@@ -87,6 +137,16 @@ for dev in "$SYS"/bus/pci/devices/*; do
 			rc=1
 			continue
 		fi
+		if [ -z "$DRY" ] && [ "$(cat "$SYS/module/vfio_pci/parameters/disable_idle_d3" 2>/dev/null)" != Y ]; then
+			echo "$bdf: vfio-pci would power the idle card down to D3hot, which locks up the machine;" >&2
+			echo "$bdf: not binding (needs \"options vfio-pci disable_idle_d3=1\" when vfio-pci loads; reboot)" >&2
+			rc=1
+			continue
+		fi
+		# Before vfio-pci can open it: no reset may ever be a D3hot round trip.
+		if [ -e "$dev/reset_method" ] && [ -n "$(cat "$dev/reset_method")" ]; then
+			write "" "$dev/reset_method"
+		fi
 		write vfio-pci "$dev/driver_override"
 		write "$bdf" "$SYS/bus/pci/drivers_probe"
 		if [ -z "$DRY" ] && [ "$(driver_of "$dev")" != vfio-pci ]; then
@@ -94,6 +154,21 @@ for dev in "$SYS"/bus/pci/devices/*; do
 			rc=1
 			continue
 		fi
+	fi
+
+	# Never hand out a card that vfio-pci could put into D3hot.
+	if [ -z "$DRY" ] && [ "$(cat "$SYS/module/vfio_pci/parameters/disable_idle_d3" 2>/dev/null)" != Y ]; then
+		echo "$bdf: vfio-pci powers idle devices down to D3hot, which locks up the machine; not giving $user access" >&2
+		rc=1
+		continue
+	fi
+	if [ -e "$dev/reset_method" ] && [ -n "$(cat "$dev/reset_method")" ]; then
+		write "" "$dev/reset_method"
+	fi
+	if [ -z "$DRY" ] && { [ ! -e "$dev/reset_method" ] || [ -n "$(cat "$dev/reset_method")" ]; }; then
+		echo "$bdf: cannot switch the card's reset methods off (kernel too old?); not giving $user access" >&2
+		rc=1
+		continue
 	fi
 
 	node="$DEV/vfio/$grp"

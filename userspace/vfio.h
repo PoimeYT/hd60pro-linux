@@ -36,11 +36,16 @@ int pci_iommu_group(const char *bdf);
 
 int vfio_open(struct vfio_dev *d, const char *bdf);
 void vfio_close(struct vfio_dev *d);
+/* Lets the card do DMA (on) or stops it (off). vfio_open leaves it off. */
+int vfio_bus_master(struct vfio_dev *d, bool on);
 int vfio_cfg_read(struct vfio_dev *d, unsigned off, void *buf, size_t len);
 int vfio_cfg_write(struct vfio_dev *d, unsigned off, const void *buf, size_t len);
 int vfio_dma_alloc(struct vfio_dev *d, struct dma_buf *b, size_t size, uint64_t iova);
 void vfio_dma_free(struct vfio_dev *d, struct dma_buf *b);
+int vfio_dma_unmap_range(struct vfio_dev *d, uint64_t iova, uint64_t size);
 int vfio_intx_enable(struct vfio_dev *d);
 int vfio_intx_unmask(struct vfio_dev *d);
+/* Registers INTx with vfio-pci and masks it, so the card can never interrupt the host. */
+int vfio_intx_silence(struct vfio_dev *d);
 
 #endif

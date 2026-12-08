@@ -103,7 +103,13 @@ static int set_bufs(struct mz_dev *m, uint32_t cmd, uint32_t size, struct dma_bu
 
 int stream_register_buffers(struct mz_dev *m, struct stream *s)
 {
-	int r = set_bufs(m, MZ_CMD_SET_BUF_VIDEO, VIDEO_BUF_SIZE, s->video, s->nvideo);
+	/* Only now, with buffers mapped behind the IOMMU, may the card do DMA. */
+	int r = vfio_bus_master(&m->vfio, true);
+	if (r) {
+		fprintf(stderr, "stream: cannot enable bus mastering\n");
+		return r;
+	}
+	r = set_bufs(m, MZ_CMD_SET_BUF_VIDEO, VIDEO_BUF_SIZE, s->video, s->nvideo);
 	if (r)
 		return r;
 	bool shared_audio = s->audio_shared;
@@ -275,12 +281,16 @@ static void bar0_wr8(struct mz_dev *m, unsigned off, uint8_t v)
 
 int stream_poll(struct mz_dev *m, struct stream *s, void (*cb)(const struct frame *, void *), void *arg)
 {
+	if (m->dead)
+		return -ENODEV;
 	mz_lock(m);
 	uint32_t irq = mz_rd(m, MZ_IRQ_STATUS);
-	if (irq == 0xffffffff) {
+	if (irq == 0xffffffff && mz_check_gone(m)) {
 		mz_unlock(m);
 		return -ENODEV;
 	}
+	if (irq == 0xffffffff)
+		irq = 0;	/* a glitch, not a status: the index registers below still say what arrived */
 	if (irq)
 		mz_ack_irq(m);
 	irq |= m->pending_irq;
